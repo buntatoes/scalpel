@@ -2,6 +2,7 @@ package scalpel
 
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path}
+import java.security.MessageDigest
 
 final case class LayerRule(
     sourceLayer: String,
@@ -13,10 +14,24 @@ final case class AnalyzerConfig(
     excludeDirs: Set[String],
     disabledRules: Set[String],
     layers: List[LayerRule],
-    maxComplexity: Int = 12
-)
+    maxComplexity: Int = 12,
+    entrypoints: List[String] = AnalyzerConfig.defaultEntrypoints
+):
+  def configHash: String =
+    val canonical =
+      excludeDirs.toList.sorted.mkString(",") + "|" +
+        disabledRules.toList.sorted.mkString(",") + "|" +
+        maxComplexity.toString + "|" +
+        entrypoints.mkString(",") + "|" +
+        layers.map(l => s"${l.sourceLayer}:${l.forbiddenTargets.mkString(",")}:${l.allowSuperglobals}").mkString(";")
+    val digest = MessageDigest.getInstance("SHA-256").digest(canonical.getBytes(StandardCharsets.UTF_8))
+    digest.take(12).map(b => f"${b & 0xff}%02x").mkString
 
 object AnalyzerConfig:
+
+  val defaultEntrypoints: List[String] = List(
+    "Controller", "Command", "Handler", "Test", "index.php", "run_tests.php", "scalpel-report.php"
+  )
 
   val default: AnalyzerConfig = AnalyzerConfig(
     excludeDirs = Set("vendor", ".git", "node_modules", ".idea", "cache", "storage"),
@@ -28,7 +43,8 @@ object AnalyzerConfig:
       LayerRule("Service", List("Controller", "Http"), allowSuperglobals = false),
       LayerRule("Repository", List("Controller", "Http"), allowSuperglobals = false)
     ),
-    maxComplexity = 12
+    maxComplexity = 12,
+    entrypoints = defaultEntrypoints
   )
 
   def load(path: Path): Either[String, AnalyzerConfig] =
@@ -63,5 +79,9 @@ object AnalyzerConfig:
           .flatMap(_.asInt)
           .filter(_ > 0)
           .getOrElse(default.maxComplexity)
-        AnalyzerConfig(excludes, disabled, parsedLayers, maxComplexity)
+        val entrypoints = obj
+          .get("entrypoints")
+          .map(_.asArr.flatMap(_.asStr))
+          .getOrElse(defaultEntrypoints)
+        AnalyzerConfig(excludes, disabled, parsedLayers, maxComplexity, entrypoints)
       }

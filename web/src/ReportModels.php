@@ -102,6 +102,21 @@ final readonly class FileStatView
     ) {}
 }
 
+final readonly class HistorySnapshot
+{
+    public function __construct(
+        public string $recordedAt,
+        public string $target,
+        public int $healthScore,
+        public int $errors,
+        public int $warnings,
+        public int $infos,
+        public float $typeCoveragePct,
+        public int $maxComplexity,
+        public int $durationMs,
+    ) {}
+}
+
 final readonly class ReportSummary
 {
     /**
@@ -123,6 +138,9 @@ final readonly class ReportSummary
         public int $totalFindings,
         public array $byCategory,
         public array $byRule,
+        public int $suppressedCount = 0,
+        public int $cacheHits = 0,
+        public string $backend = 'scalpel-cli',
     ) {}
 
     public function durationMillis(): int

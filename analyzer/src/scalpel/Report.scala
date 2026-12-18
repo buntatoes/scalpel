@@ -2,8 +2,15 @@ package scalpel
 
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path}
-import java.util.concurrent.{Callable, Executors}
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.{Callable, ConcurrentHashMap, Executors}
 import scala.jdk.CollectionConverters.*
+
+final case class AnalyzeOptions(
+    useCache: Boolean = true,
+    cacheFile: Option[Path] = None,
+    onlyFiles: Option[Set[String]] = None
+)
 
 final case class ProjectReport(
     target: String,
@@ -14,6 +21,8 @@ final case class ProjectReport(
     typedSignatures: Int,
     totalSignatures: Int,
     maxComplexity: Int,
+    suppressedCount: Int,
+    cacheHits: Int,
     files: List[FileAnalysis],
     findings: List[Finding],
     edges: List[NamespaceEdge]
@@ -31,7 +40,11 @@ object Report:
     val penalty = errors * 10 + warnings * 3 + infos * 1
     math.max(0, math.min(100, 100 - penalty))
 
-  def analyzePath(target: Path, config: AnalyzerConfig): ProjectReport =
+  def analyzePath(
+      target: Path,
+      config: AnalyzerConfig,
+      options: AnalyzeOptions = AnalyzeOptions()
+  ): ProjectReport =
     val startedNs = System.nanoTime()
     val normRoot = target.toAbsolutePath.normalize()
 
@@ -53,50 +66,101 @@ object Report:
         finally stream.close()
       else Nil
 
+    val cachePathOpt: Option[Path] =
+      if !options.useCache then None
+      else
+        options.cacheFile.orElse {
+          if Files.isDirectory(normRoot) then Some(normRoot.resolve(".scalpel-cache.json"))
+          else None
+        }
+
+    val existingCache: Map[String, CachedFileEntry] =
+      cachePathOpt.map(Cache.load).getOrElse(Map.empty)
+    val updatedCache = new ConcurrentHashMap[String, CachedFileEntry]()
+    val hitCounter = new AtomicInteger(0)
+    val cfgHash = config.configHash
+
     val executor = Executors.newVirtualThreadPerTaskExecutor()
-    val analyses: List[FileAnalysis] =
+    val perFilePairs: List[(FileAnalysis, Map[Int, Set[String]])] =
       try
         val tasks = phpFiles.map { filePath =>
-          new Callable[FileAnalysis]:
-            override def call(): FileAnalysis =
+          new Callable[(FileAnalysis, Map[Int, Set[String]])]:
+            override def call(): (FileAnalysis, Map[Int, Set[String]]) =
               val rel =
                 if Files.isRegularFile(normRoot) then normRoot.getFileName.toString
                 else normRoot.relativize(filePath).toString.replace('\\', '/')
               val content = Files.readString(filePath, StandardCharsets.UTF_8)
-              val lines = content.split("\r?\n", -1).toVector
-              val tokens = Lexer.tokenize(rel, content)
-              val ast = new Parser(rel, tokens).parseFile()
-              Rules.analyzeFile(ast, lines, config)
+              val keyHash = Cache.sha256(cfgHash + "|" + content)
+              existingCache.get(rel) match
+                case Some(cached) if cached.contentHash == keyHash =>
+                  hitCounter.incrementAndGet()
+                  updatedCache.put(rel, cached)
+                  (cached.analysis, cached.suppressions)
+                case _ =>
+                  val lines = content.split("\r?\n", -1).toVector
+                  val tokens = Lexer.tokenize(rel, content)
+                  val ast = new Parser(rel, tokens).parseFile()
+                  val analysis = Rules.analyzeFile(ast, lines, config)
+                  val sups = Rules.parseInlineSuppressions(lines)
+                  updatedCache.put(rel, CachedFileEntry(keyHash, analysis, sups))
+                  (analysis, sups)
         }
         executor.invokeAll(tasks.asJava).asScala.map(_.get()).toList
       finally executor.close()
 
-    val allFindings = analyses
-      .flatMap(_.findings)
+    cachePathOpt.foreach { cp =>
+      Cache.save(cp, updatedCache.asScala.toMap)
+    }
+
+    val analyses = perFilePairs.map(_._1)
+    val suppressionsByFile = perFilePairs.map { case (a, sups) => a.path -> sups }.toMap
+    val crossFindings = ProjectRules.analyzeProject(normRoot, analyses, suppressionsByFile, config)
+
+    val crossByFile = crossFindings.groupBy(_.file)
+    val mergedAnalyses = analyses.map { fa =>
+      val extra = crossByFile.getOrElse(fa.path, Nil)
+      if extra.isEmpty then fa
+      else fa.copy(findings = (fa.findings ++ extra).sortBy(f => (f.line, f.col, f.ruleId)))
+    }
+
+    val (scopedAnalyses, scopedCrossFindings) = options.onlyFiles match
+      case Some(allowed) =>
+        val filteredFiles = mergedAnalyses.filter(f => allowed.contains(f.path))
+        val filteredCross = crossFindings.filter(f => allowed.contains(f.file))
+        (filteredFiles, filteredCross)
+      case None =>
+        (mergedAnalyses, crossFindings)
+
+    val allFindings = (scopedAnalyses.flatMap(_.findings) ++
+      scopedCrossFindings.filterNot(cf => scopedAnalyses.exists(_.path == cf.file)))
+      .distinctBy(f => (f.ruleId, f.file, f.line, f.col, f.message))
       .sortBy(f => (-f.severity.rank, f.file, f.line, f.col, f.ruleId))
 
-    val allEdges = analyses
+    val allEdges = scopedAnalyses
       .flatMap(_.edges)
       .distinctBy(e => (e.fromNamespace, e.toNamespace, e.violation))
       .sortBy(e => (e.fromNamespace, e.toNamespace))
 
     val score = computeHealthScore(allFindings)
-    val strictCount = analyses.count(_.hasStrictTypes)
-    val typedSigs = analyses.map(_.typedSignatures).sum
-    val totalSigs = analyses.map(_.totalSignatures).sum
-    val maxCx = if analyses.isEmpty then 1 else analyses.map(_.maxComplexity).max
+    val strictCount = scopedAnalyses.count(_.hasStrictTypes)
+    val typedSigs = scopedAnalyses.map(_.typedSignatures).sum
+    val totalSigs = scopedAnalyses.map(_.totalSignatures).sum
+    val maxCx = if scopedAnalyses.isEmpty then 1 else scopedAnalyses.map(_.maxComplexity).max
+    val suppressedTotal = scopedAnalyses.map(_.suppressedCount).sum
     val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000L
 
     ProjectReport(
       target = target.toString,
-      filesAnalyzed = analyses.length,
+      filesAnalyzed = scopedAnalyses.length,
       durationMs = elapsedMs,
       healthScore = score,
       strictTypesFiles = strictCount,
       typedSignatures = typedSigs,
       totalSignatures = totalSigs,
       maxComplexity = maxCx,
-      files = analyses,
+      suppressedCount = suppressedTotal,
+      cacheHits = hitCounter.get(),
+      files = scopedAnalyses,
       findings = allFindings,
       edges = allEdges
     )
@@ -136,7 +200,7 @@ object Report:
     val obj = JsonVal.JObj(
       List(
         "tool"         -> JsonVal.JStr("scalpel"),
-        "version"      -> JsonVal.JStr("0.1.0"),
+        "version"      -> JsonVal.JStr("0.2.0"),
         "fingerprints" -> JsonVal.JArr(fps.map(JsonVal.JStr.apply))
       )
     )
@@ -171,7 +235,7 @@ object Report:
     val root = JsonVal.JObj(
       List(
         "tool"    -> JsonVal.JStr("scalpel"),
-        "version" -> JsonVal.JStr("0.1.0"),
+        "version" -> JsonVal.JStr("0.2.0"),
         "target"  -> JsonVal.JStr(report.target),
         "summary" -> JsonVal.JObj(
           List(
@@ -183,6 +247,8 @@ object Report:
             "totalSignatures"  -> JsonVal.JNum(report.totalSignatures),
             "typeCoveragePct"  -> JsonVal.JNum(typeCovPct),
             "maxComplexity"    -> JsonVal.JNum(report.maxComplexity),
+            "suppressedCount"  -> JsonVal.JNum(report.suppressedCount),
+            "cacheHits"        -> JsonVal.JNum(report.cacheHits),
             "errors"           -> JsonVal.JNum(errors),
             "warnings"         -> JsonVal.JNum(warnings),
             "infos"            -> JsonVal.JNum(infos),
@@ -247,19 +313,27 @@ object Report:
 
   def toSarif(report: ProjectReport): String =
     val rulesMeta = List(
-      "SEC001" -> "Potential SQL injection via tainted input",
-      "SEC002" -> "Potential command injection via tainted input",
-      "SEC003" -> "Dynamic file inclusion or path traversal",
-      "SEC004" -> "Unsafe eval() or unserialize() usage",
-      "SEC005" -> "Potential XSS via unescaped tainted output",
+      "SEC001"  -> "Potential SQL injection via tainted input",
+      "SEC002"  -> "Potential command injection via tainted input",
+      "SEC003"  -> "Dynamic file inclusion or path traversal",
+      "SEC004"  -> "Unsafe eval() or unserialize() usage",
+      "SEC005"  -> "Potential XSS via unescaped tainted output",
+      "SEC006"  -> "Weak cryptographic hash on password or secret material",
       "ARCH001" -> "Namespace architectural layer dependency violation",
       "ARCH002" -> "Direct PHP superglobal access in restricted layer",
       "ARCH003" -> "Function or method exceeds cyclomatic complexity threshold",
+      "ARCH004" -> "Circular namespace dependency detected",
+      "ARCH005" -> "PSR-4 autoload namespace or filename mismatch",
       "TYPE001" -> "Missing declare(strict_types=1)",
       "TYPE002" -> "Missing parameter or return type declaration",
+      "TYPE003" -> "Potential null dereference on nullable variable",
+      "TYPE004" -> "PHPDoc annotation disagrees with native PHP type",
       "DEAD001" -> "Unreachable statement after terminal instruction",
       "DEAD002" -> "Unused import or private method",
-      "DEAD003" -> "Unused local variable"
+      "DEAD003" -> "Unused local variable",
+      "DEAD004" -> "Unreferenced declaration across project",
+      "MOD001"  -> "PHP 8.6 deprecated identifier name",
+      "MOD002"  -> "Deeply nested calls eligible for PHP 8.5/8.6 pipe chains"
     ).map { case (id, desc) =>
       JsonVal.JObj(
         List(
@@ -315,7 +389,7 @@ object Report:
                     "driver" -> JsonVal.JObj(
                       List(
                         "name"    -> JsonVal.JStr("scalpel"),
-                        "version" -> JsonVal.JStr("0.1.0"),
+                        "version" -> JsonVal.JStr("0.2.0"),
                         "rules"   -> JsonVal.JArr(rulesMeta)
                       )
                     )
@@ -336,9 +410,11 @@ object Report:
     val warnings = report.findings.count(_.severity == Severity.Warning)
     val infos = report.findings.count(_.severity == Severity.Info)
 
-    sb.append(s"scalpel 0.1.0 — analyzed ${report.filesAnalyzed} PHP file(s) in ${report.durationMs} ms\n")
+    sb.append(s"scalpel 0.2.0 — analyzed ${report.filesAnalyzed} PHP file(s) in ${report.durationMs} ms (cache hits: ${report.cacheHits})\n")
     sb.append(s"Health score: ${report.healthScore}/100 | strict_types: ${report.strictTypesFiles}/${report.filesAnalyzed} | typed signatures: ${report.typedSignatures}/${report.totalSignatures} | max complexity: ${report.maxComplexity}\n")
-    sb.append(s"Findings: $errors error(s), $warnings warning(s), $infos info(s)\n")
+    sb.append(s"Findings: $errors error(s), $warnings warning(s), $infos info(s)")
+    if report.suppressedCount > 0 then sb.append(s" (${report.suppressedCount} suppressed inline)")
+    sb.append("\n")
 
     if report.edges.exists(_.violation) then
       sb.append("\nArchitecture violations:\n")

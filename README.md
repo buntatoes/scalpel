@@ -4,10 +4,10 @@ PHP 8.6 static analyzer and architectural linter written in Scala 3, paired with
 
 ## Layout
 
-- `analyzer/` — Scala 3.10.1 lexer, parser, sink-aware taint engine, architecture/complexity/type/dead-code rules, virtual-thread parallel scanner, SARIF/JSON/baseline support, and HTTP API.
+- `analyzer/` — Scala 3.10.1 lexer, parser, intra- and cross-file taint/architecture/type/dead-code engine, incremental SHA-256 cache, autofixer, SARIF/JSON/baseline exporter, and HTTP server.
 - `bin/scalpel-cli` — Packaged standalone executable built from `analyzer/`.
-- `web/` — PHP 8.6 report models, CLI (`web/bin/scalpel-report.php`), web dashboard (`web/public/index.php`), and tests (`web/tests/run_tests.php`).
-- `examples/sample-app/` — Multi-layer PHP 8.6 sample codebase demonstrating clean code and flagged violations.
+- `web/` — PHP 8.6 report models, SQLite history store (`pdo_sqlite`), `scalpel serve` HTTP bridge, CLI (`web/bin/scalpel-report.php`), web dashboard (`web/public/index.php`), and tests (`web/tests/run_tests.php`).
+- `examples/sample-app/` — Multi-layer PHP 8.6 sample codebase with `composer.json` PSR-4 mapping.
 - `tests/scala/AnalyzerTests.scala` — Scala 3 unit and integration test suite.
 
 ## Usage
@@ -16,35 +16,37 @@ Run the Scala analyzer directly:
 
 ```bash
 ./bin/scalpel-cli analyze examples/sample-app
-./bin/scalpel-cli analyze examples/sample-app --format json
 ./bin/scalpel-cli analyze examples/sample-app --format sarif
 ./bin/scalpel-cli analyze examples/sample-app --write-baseline scalpel-baseline.json
 ./bin/scalpel-cli analyze examples/sample-app --baseline scalpel-baseline.json
+./bin/scalpel-cli analyze path/to/src --fix
+./bin/scalpel-cli analyze . --git-diff main
 ```
 
-Run the PHP 8.6 companion CLI, tests, and web dashboard:
+Run the persistent analyzer daemon and PHP 8.6 web dashboard:
+
+```bash
+./bin/scalpel-cli serve . --port 8088
+frankenphp php-server --listen 127.0.0.1:8080 --root web/public
+```
+
+Run the PHP 8.6 companion CLI and test suites:
 
 ```bash
 php web/tests/run_tests.php
 php web/bin/scalpel-report.php examples/sample-app --html /tmp/scalpel-report.html --sarif /tmp/scalpel-report.sarif
-frankenphp php-server --listen 127.0.0.1:8080 --root web/public
-```
-
-Run the Scala test suite:
-
-```bash
 scala-cli run --server=false tests/scala/AnalyzerTests.scala
 ```
 
+Suppress a specific line with `// @scalpel-ignore RULE_ID` (inline or on the preceding line).
+
 ## Rules Implemented
 
-- `SEC001` — SQL injection taint flow (`$_GET`/`$_POST` through assignments, interpolations, and pipes into `query`/`exec`/`mysqli_query`).
-- `SEC002` — Command injection taint flow (`exec`, `shell_exec`, `system`, `passthru`, `proc_open`, `popen`, backticks, and piped `|>` shell sinks).
-- `SEC003` — Tainted dynamic `include`/`require` and `file_get_contents`/`unlink`/`fopen` paths.
-- `SEC004` — `eval()` and unsafe `unserialize()` calls without `['allowed_classes' => false]`.
-- `SEC005` — Potential XSS via tainted unescaped output in `echo` / `print` / `<?=`.
-- `ARCH001` — Configurable namespace layer dependency violations (`use` imports and inline FQCNs via `scalpel.json`).
-- `ARCH002` — Direct PHP superglobal access inside restricted layers.
+- `SEC001`–`SEC005` — Sink-aware intra- and cross-file taint flows (SQL injection, command injection, path traversal, `eval`/`unserialize`, and unescaped XSS output).
+- `SEC006` — Weak `md5`/`sha1` hashing on password or secret variables.
+- `ARCH001` / `ARCH002` — Configurable namespace layer violations (`use` and inline FQCNs) and direct superglobal access in restricted layers.
 - `ARCH003` — Cyclomatic complexity limit (`maxComplexity` in `scalpel.json`).
-- `TYPE001` / `TYPE002` — Missing `declare(strict_types=1);` and missing parameter or return type declarations.
-- `DEAD001` / `DEAD002` / `DEAD003` — Unreachable statements, unused `use` imports or `private` methods, and unread local variables.
+- `ARCH004` / `ARCH005` — Circular namespace cycle detection (Tarjan SCC) and `composer.json` PSR-4 namespace/filename alignment.
+- `TYPE001`–`TYPE004` — Missing `declare(strict_types=1);`, missing parameter/return type hints, nullable dereferences without `?->`/guards, and PHPDoc `@param`/`@return` parity.
+- `DEAD001`–`DEAD004` — Unreachable statements, unused `use` imports or `private` methods, unread local variables, and cross-file unreferenced declarations.
+- `MOD001` / `MOD002` — PHP 8.6 deprecated identifiers (`let`/`is`/`_`) and nested calls convertible to `|>` pipe chains.

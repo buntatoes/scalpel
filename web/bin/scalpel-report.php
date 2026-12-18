@@ -4,6 +4,7 @@
 declare(strict_types=1);
 
 require_once dirname(__DIR__) . '/src/ReportModels.php';
+require_once dirname(__DIR__) . '/src/HistoryStore.php';
 require_once dirname(__DIR__) . '/src/ReportService.php';
 
 use Scalpel\Web\Category;
@@ -22,11 +23,13 @@ $sarifOut = null;
 $configPath = null;
 $baselinePath = null;
 $writeBaselinePath = null;
+$useCache = true;
+$applyFix = false;
 
 for ($i = 0; $i < count($args); $i++) {
     $arg = $args[$i];
     if ($arg === '--help' || $arg === '-h') {
-        echo "Usage: scalpel-report.php <path> [--severity error|warning|info] [--category security|architecture|type-safety|dead-code] [--dir asc|desc] [--query text] [--config file] [--baseline file] [--write-baseline file] [--html out.html] [--sarif out.sarif]\n";
+        echo "Usage: scalpel-report.php <path> [--severity error|warning|info] [--category security|architecture|type-safety|dead-code] [--dir asc|desc] [--query text] [--config file] [--baseline file] [--write-baseline file] [--fix] [--no-cache] [--html out.html] [--sarif out.sarif]\n";
         exit(0);
     } elseif ($arg === '--severity' && isset($args[$i + 1])) {
         $severity = Severity::tryFrom($args[++$i]);
@@ -46,6 +49,10 @@ for ($i = 0; $i < count($args); $i++) {
         $baselinePath = $args[++$i];
     } elseif ($arg === '--write-baseline' && isset($args[$i + 1])) {
         $writeBaselinePath = $args[++$i];
+    } elseif ($arg === '--no-cache') {
+        $useCache = false;
+    } elseif ($arg === '--fix') {
+        $applyFix = true;
     } elseif (!str_starts_with($arg, '-')) {
         $target = $arg;
     }
@@ -53,7 +60,7 @@ for ($i = 0; $i < count($args); $i++) {
 
 $targetPath = $target ?? dirname(__DIR__, 2) . '/examples/sample-app';
 $service = new ReportService();
-$report = $service->runAnalyzer($targetPath, $configPath, $baselinePath, $writeBaselinePath);
+$report = $service->runAnalyzer($targetPath, $configPath, $baselinePath, $writeBaselinePath, $useCache, $applyFix);
 
 $filter = new ReportFilter(
     severity: $severity,
@@ -66,11 +73,13 @@ $findings = $service->filterAndSort($report, $filter);
 
 $summary = $report->summary;
 echo sprintf(
-    "scalpel PHP 8.6 report (%s): score %d/100 | %d files in %d ms | max complexity %d | %d error(s), %d warning(s), %d info(s)\n",
+    "scalpel PHP 8.6 report (%s): score %d/100 | %d files in %d ms (cache hits: %d, suppressed: %d) | max complexity %d | %d error(s), %d warning(s), %d info(s)\n",
     $report->target,
     $summary->healthScore,
     $summary->filesAnalyzed,
     $summary->durationMillis(),
+    $summary->cacheHits,
+    $summary->suppressedCount,
     $summary->maxComplexity,
     $summary->errors,
     $summary->warnings,
@@ -97,7 +106,7 @@ if ($htmlOut !== null) {
 }
 
 if ($sarifOut !== null) {
-    $sarif = $service->runAnalyzerRaw($targetPath, 'sarif', $configPath, $baselinePath);
+    $sarif = $service->runAnalyzerRaw($targetPath, 'sarif', $configPath, $baselinePath, useCache: $useCache);
     file_put_contents($sarifOut, $sarif);
     echo "Wrote SARIF report to {$sarifOut}\n";
 }

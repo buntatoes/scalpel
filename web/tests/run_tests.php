@@ -3,9 +3,11 @@
 declare(strict_types=1);
 
 require_once dirname(__DIR__) . '/src/ReportModels.php';
+require_once dirname(__DIR__) . '/src/HistoryStore.php';
 require_once dirname(__DIR__) . '/src/ReportService.php';
 
 use Scalpel\Web\Category;
+use Scalpel\Web\HistoryStore;
 use Scalpel\Web\ReportFilter;
 use Scalpel\Web\ReportService;
 use Scalpel\Web\Severity;
@@ -19,7 +21,7 @@ function verify(bool $condition, string $message): void
 
 $sampleJson = json_encode([
     'tool' => 'scalpel',
-    'version' => '0.1.0',
+    'version' => '0.2.0',
     'target' => 'examples/sample-app',
     'summary' => [
         'filesAnalyzed' => 3,
@@ -30,6 +32,8 @@ $sampleJson = json_encode([
         'totalSignatures' => 6,
         'typeCoveragePct' => 83.3,
         'maxComplexity' => 4,
+        'suppressedCount' => 1,
+        'cacheHits' => 2,
         'errors' => 2,
         'warnings' => 1,
         'infos' => 1,
@@ -119,6 +123,8 @@ $report = $service->fromJson($sampleJson);
 verify($report->summary->healthScore === 72, 'Expected healthScore 72');
 verify($report->summary->durationMillis() === 14, 'Expected duration 14 ms');
 verify($report->summary->maxComplexity === 4, 'Expected maxComplexity 4');
+verify($report->summary->suppressedCount === 1, 'Expected suppressedCount 1');
+verify($report->summary->cacheHits === 2, 'Expected cacheHits 2');
 
 $desc = $service->filterAndSort($report, new ReportFilter(direction: SortDirection::Descending));
 verify(count($desc) === 3, 'Expected 3 findings descending');
@@ -134,20 +140,38 @@ $secOnly = $service->filterAndSort($report, new ReportFilter(category: Category:
 verify(count($secOnly) === 1, 'Expected 1 filtered security finding');
 verify($secOnly[0]->ruleId === 'SEC001', 'Expected SEC001');
 
-$html = $service->renderHtml($report, new ReportFilter(), 'examples/sample-app');
+$depSvg = $service->renderDependencySvg($report->edges);
+verify(str_contains($depSvg, 'arrow-bad'), 'Expected violating arrow marker in SVG');
+
+$tmpDb = sys_get_temp_dir() . '/scalpel-history-' . getmypid() . '.sqlite';
+@unlink($tmpDb);
+$store = new HistoryStore($tmpDb);
+$store->record($report, 'examples/sample-app');
+$store->record($report, 'examples/sample-app');
+$snaps = $store->recent('examples/sample-app');
+verify(count($snaps) === 2, 'Expected 2 SQLite snapshots');
+$trendSvg = $store->renderSparklineSvg($snaps);
+verify(str_contains($trendSvg, '<polyline'), 'Expected sparkline polyline SVG');
+@unlink($tmpDb);
+
+$html = $service->renderHtml($report, new ReportFilter(), 'examples/sample-app', $snaps, $store);
 verify(str_contains($html, 'Health Score'), 'Expected Health Score in HTML');
 verify(str_contains($html, 'SQL injection'), 'Expected finding message in HTML');
 verify(str_contains($html, 'ctx-hit'), 'Expected highlighted context row in HTML');
 verify(str_contains($html, 'Export SARIF'), 'Expected SARIF export link in HTML');
+verify(str_contains($html, 'Namespace Dependency Diagram'), 'Expected SVG dependency diagram');
+verify(str_contains($html, 'Health Score Trend'), 'Expected SQLite trend section');
+
+verify($service->tryServerRequest('.', 'json', 'http://127.0.0.1:1') === null, 'Expected unreachable server fallback to return null');
 
 $sampleApp = dirname(__DIR__, 2) . '/examples/sample-app';
-$liveReport = $service->runAnalyzer($sampleApp);
+$liveReport = $service->runAnalyzer($sampleApp, useCache: false);
 verify($liveReport->summary->filesAnalyzed === 4, 'Expected 4 files in sample-app');
-verify($liveReport->summary->errors >= 5, 'Expected >= 5 errors in sample-app');
+verify($liveReport->summary->errors >= 6, 'Expected >= 6 errors in sample-app including cross-file taint');
 
-$liveSarif = $service->runAnalyzerRaw($sampleApp, 'sarif');
+$liveSarif = $service->runAnalyzerRaw($sampleApp, 'sarif', useCache: false);
 /** @var array<string, mixed> $sarifData */
 $sarifData = json_decode($liveSarif, true, 512, JSON_THROW_ON_ERROR);
 verify(($sarifData['version'] ?? '') === '2.1.0', 'Expected SARIF 2.1.0');
 
-echo "PHP 8.6 companion tests: 15 passed, 0 failed.\n";
+echo "PHP 8.6 companion tests: 22 passed, 0 failed.\n";

@@ -5,6 +5,9 @@ analyzer/.scala-build/
 analyzer/.bsp/
 tests/scala/.scala-build/
 tests/scala/.bsp/
+web/storage/*.sqlite
+.scalpel-cache.json
+**/.scalpel-cache.json
 *.log
 *.sarif
 *-baseline.json

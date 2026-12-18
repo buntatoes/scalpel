@@ -3,9 +3,11 @@
 declare(strict_types=1);
 
 require_once dirname(__DIR__) . '/src/ReportModels.php';
+require_once dirname(__DIR__) . '/src/HistoryStore.php';
 require_once dirname(__DIR__) . '/src/ReportService.php';
 
 use Scalpel\Web\Category;
+use Scalpel\Web\HistoryStore;
 use Scalpel\Web\ReportFilter;
 use Scalpel\Web\ReportService;
 use Scalpel\Web\Severity;
@@ -64,10 +66,15 @@ try {
     $displayTarget = str_starts_with($resolvedTarget, $resolvedRoot . '/')
         ? substr($resolvedTarget, strlen($resolvedRoot) + 1)
         : $resolvedTarget;
+
+    $historyStore = new HistoryStore($projectRoot . '/web/storage/history.sqlite');
+    $historyStore->record($report, $displayTarget);
+    $snapshots = $historyStore->recent($displayTarget, 20);
+
     if ($errorMsg !== null) {
         header('X-Scalpel-Warning: ' . $errorMsg);
     }
-    echo $service->renderHtml($report, $filter, $displayTarget);
+    echo $service->renderHtml($report, $filter, $displayTarget, $snapshots, $historyStore);
 } catch (Throwable $e) {
     http_response_code(500);
     header('Content-Type: text/plain; charset=utf-8');

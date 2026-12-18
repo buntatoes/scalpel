@@ -1,14 +1,14 @@
 package scalpel
 
 import com.sun.net.httpserver.{HttpExchange, HttpServer}
-import java.net.InetSocketAddress
+import java.net.{InetSocketAddress, URLDecoder}
 import java.nio.charset.StandardCharsets
-import java.nio.file.{Files, Paths}
+import java.nio.file.{Files, Path, Paths}
 import java.util.concurrent.Executors
 
 object Main:
 
-  val Version = "0.1.0"
+  val Version = "0.2.0"
 
   def main(args: Array[String]): Unit =
     args.toList match
@@ -32,8 +32,8 @@ object Main:
       """scalpel — PHP 8.6 Static Analyzer & Architectural Linter (Scala 3)
         |
         |Usage:
-        |  scalpel analyze <path> [--format text|json|sarif] [--config <scalpel.json>] [--baseline <file>] [--write-baseline <file>] [--fail-on error|warning|none]
-        |  scalpel serve <path> [--port 8088] [--config <scalpel.json>]
+        |  scalpel analyze <path> [--format text|json|sarif] [--config <scalpel.json>] [--baseline <file>] [--write-baseline <file>] [--fix] [--git-diff <ref>] [--no-cache] [--cache-file <file>] [--fail-on error|warning|none]
+        |  scalpel serve <path> [--port 8088] [--config <scalpel.json>] [--no-cache]
         |  scalpel version
         |""".stripMargin
     )
@@ -44,6 +44,10 @@ object Main:
     var configOpt: Option[String] = None
     var baselineOpt: Option[String] = None
     var writeBaselineOpt: Option[String] = None
+    var applyFix = false
+    var gitDiffRef: Option[String] = None
+    var useCache = true
+    var cacheFileOpt: Option[String] = None
     var failOn = "error"
 
     var i = 0
@@ -61,6 +65,22 @@ object Main:
           i += 2
         case "--write-baseline" if i + 1 < arr.length =>
           writeBaselineOpt = Some(arr(i + 1))
+          i += 2
+        case "--fix" =>
+          applyFix = true
+          i += 1
+        case "--git-diff" =>
+          if i + 1 < arr.length && !arr(i + 1).startsWith("-") then
+            gitDiffRef = Some(arr(i + 1))
+            i += 2
+          else
+            gitDiffRef = Some("HEAD")
+            i += 1
+        case "--no-cache" =>
+          useCache = false
+          i += 1
+        case "--cache-file" if i + 1 < arr.length =>
+          cacheFileOpt = Some(arr(i + 1))
           i += 2
         case "--fail-on" if i + 1 < arr.length =>
           failOn = arr(i + 1).toLowerCase
@@ -90,7 +110,21 @@ object Main:
         System.err.println(s"Failed to parse config $configPath: $err")
         sys.exit(2)
 
-    val rawReport = Report.analyzePath(targetPath, config)
+    val onlyFilesOpt = gitDiffRef.map(ref => resolveGitChangedPhpFiles(targetPath, ref))
+    val analyzeOpts = AnalyzeOptions(
+      useCache = useCache,
+      cacheFile = cacheFileOpt.map(Paths.get(_)),
+      onlyFiles = onlyFilesOpt
+    )
+
+    var rawReport = Report.analyzePath(targetPath, config, analyzeOpts)
+
+    if applyFix then
+      val fixRes = Fixer.applyFixes(targetPath, rawReport)
+      if fixRes.fixesApplied > 0 then
+        System.err.println(s"Applied ${fixRes.fixesApplied} autofix(es) across ${fixRes.filesModified} file(s)")
+        rawReport = Report.analyzePath(targetPath, config, analyzeOpts)
+
     writeBaselineOpt.foreach { outStr =>
       val outPath = Paths.get(outStr)
       val count = Report.writeBaseline(rawReport, outPath)
@@ -121,10 +155,36 @@ object Main:
       case "warning" if errors + warnings > 0 => sys.exit(1)
       case _                                  => ()
 
+  private def resolveGitChangedPhpFiles(targetRoot: Path, ref: String): Set[String] =
+    val normRoot = targetRoot.toAbsolutePath.normalize()
+    val workDir = if Files.isDirectory(normRoot) then normRoot.toFile else normRoot.getParent.toFile
+
+    def runGit(gitArgs: String*): List[String] =
+      val pb = new ProcessBuilder(("git" +: gitArgs)*)
+      pb.directory(workDir)
+      pb.redirectErrorStream(true)
+      val p = pb.start()
+      val out = new String(p.getInputStream.readAllBytes(), StandardCharsets.UTF_8)
+      val code = p.waitFor()
+      if code == 0 then out.split("\r?\n").map(_.trim).filter(_.nonEmpty).toList
+      else Nil
+
+    val repoTop = runGit("rev-parse", "--show-toplevel").headOption.map(Paths.get(_)).getOrElse(normRoot)
+    val changed = runGit("diff", "--name-only", ref) ++ runGit("ls-files", "--others", "--exclude-standard")
+    changed
+      .filter(_.endsWith(".php"))
+      .flatMap { gitRel =>
+        val abs = repoTop.resolve(gitRel).normalize()
+        if abs.startsWith(normRoot) then Some(normRoot.relativize(abs).toString.replace('\\', '/'))
+        else None
+      }
+      .toSet
+
   private def runServe(args: List[String]): Unit =
     var targetOpt: Option[String] = None
     var port = 8088
     var configOpt: Option[String] = None
+    var useCache = true
 
     var i = 0
     val arr = args.toArray
@@ -136,6 +196,9 @@ object Main:
         case "--config" if i + 1 < arr.length =>
           configOpt = Some(arr(i + 1))
           i += 2
+        case "--no-cache" =>
+          useCache = false
+          i += 1
         case pathArg if !pathArg.startsWith("-") =>
           targetOpt = Some(pathArg)
           i += 1
@@ -143,17 +206,37 @@ object Main:
           System.err.println(s"Unknown flag: $flag")
           sys.exit(2)
 
-    val targetPath = Paths.get(targetOpt.getOrElse("."))
-    val configPath = configOpt
+    val baseRoot = Paths.get(targetOpt.getOrElse(".")).toAbsolutePath.normalize()
+    val defaultConfigPath = configOpt
       .map(Paths.get(_))
-      .getOrElse(targetPath.resolve("scalpel.json"))
+      .getOrElse(baseRoot.resolve("scalpel.json"))
+
+    def resolveRequestedTarget(ex: HttpExchange): Path =
+      val query = Option(ex.getRequestURI.getRawQuery).getOrElse("")
+      val params = query
+        .split("&")
+        .filter(_.contains("="))
+        .map { kv =>
+          val idx = kv.indexOf('=')
+          val k = URLDecoder.decode(kv.substring(0, idx), StandardCharsets.UTF_8)
+          val v = URLDecoder.decode(kv.substring(idx + 1), StandardCharsets.UTF_8)
+          k -> v
+        }
+        .toMap
+      params.get("target").filter(_.trim.nonEmpty) match
+        case Some(req) =>
+          val p = Paths.get(req.trim)
+          val candidate = (if p.isAbsolute then p else baseRoot.resolve(p)).toAbsolutePath.normalize()
+          if candidate.startsWith(baseRoot) && Files.exists(candidate) then candidate else baseRoot
+        case None => baseRoot
 
     val server = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 0)
     server.setExecutor(Executors.newVirtualThreadPerTaskExecutor())
 
     server.createContext("/api/report", (ex: HttpExchange) => {
-      val cfg = AnalyzerConfig.load(configPath).getOrElse(AnalyzerConfig.default)
-      val report = Report.analyzePath(targetPath, cfg)
+      val target = resolveRequestedTarget(ex)
+      val cfg = AnalyzerConfig.load(defaultConfigPath).getOrElse(AnalyzerConfig.default)
+      val report = Report.analyzePath(target, cfg, AnalyzeOptions(useCache = useCache))
       val body = Report.toJson(report).getBytes(StandardCharsets.UTF_8)
       ex.getResponseHeaders.add("Content-Type", "application/json; charset=utf-8")
       ex.sendResponseHeaders(200, body.length)
@@ -162,8 +245,9 @@ object Main:
     })
 
     server.createContext("/api/sarif", (ex: HttpExchange) => {
-      val cfg = AnalyzerConfig.load(configPath).getOrElse(AnalyzerConfig.default)
-      val report = Report.analyzePath(targetPath, cfg)
+      val target = resolveRequestedTarget(ex)
+      val cfg = AnalyzerConfig.load(defaultConfigPath).getOrElse(AnalyzerConfig.default)
+      val report = Report.analyzePath(target, cfg, AnalyzeOptions(useCache = useCache))
       val body = Report.toSarif(report).getBytes(StandardCharsets.UTF_8)
       ex.getResponseHeaders.add("Content-Type", "application/sarif+json; charset=utf-8")
       ex.sendResponseHeaders(200, body.length)
@@ -180,5 +264,5 @@ object Main:
     })
 
     server.start()
-    println(s"scalpel JSON API listening on http://127.0.0.1:$port/api/report (target: $targetPath)")
+    println(s"scalpel JSON API listening on http://127.0.0.1:$port/api/report (root: $baseRoot)")
     Thread.currentThread().join()

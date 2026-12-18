@@ -23,29 +23,22 @@ final class ReportService
         ?string $configPath = null,
         ?string $baselinePath = null,
         ?string $writeBaselinePath = null,
+        bool $useCache = true,
+        bool $applyFix = false,
     ): string {
-        $root = dirname(__DIR__, 2);
-        $cmd = $this->buildCommand($root, $targetPath, $format, $configPath, $baselinePath, $writeBaselinePath);
-        $descriptors = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
+        $canUseServer = !$applyFix
+            && ($configPath === null || $configPath === '')
+            && ($baselinePath === null || $baselinePath === '')
+            && ($writeBaselinePath === null || $writeBaselinePath === '');
 
-        $proc = proc_open($cmd, $descriptors, $pipes, $root);
-        if (!is_resource($proc)) {
-            throw new RuntimeException('Failed to start Scala analyzer process.');
+        if ($canUseServer) {
+            $fromServer = $this->tryServerRequest($targetPath, $format);
+            if ($fromServer !== null) {
+                return $fromServer;
+            }
         }
 
-        fclose($pipes[0]);
-        $stdout = stream_get_contents($pipes[1]);
-        $stderr = stream_get_contents($pipes[2]);
-        fclose($pipes[1]);
-        fclose($pipes[2]);
-        $exitCode = proc_close($proc);
-
-        if ($exitCode !== 0 || !is_string($stdout) || trim($stdout) === '') {
-            $errText = is_string($stderr) ? trim($stderr) : 'unknown error';
-            throw new RuntimeException("Analyzer exited with code {$exitCode}: {$errText}");
-        }
-
-        return $stdout;
+        return $this->runCliRaw($targetPath, $format, $configPath, $baselinePath, $writeBaselinePath, $useCache, $applyFix);
     }
 
     public function runAnalyzer(
@@ -53,21 +46,75 @@ final class ReportService
         ?string $configPath = null,
         ?string $baselinePath = null,
         ?string $writeBaselinePath = null,
+        bool $useCache = true,
+        bool $applyFix = false,
     ): AnalysisReport {
-        $stdout = $this->runAnalyzerRaw($targetPath, 'json', $configPath, $baselinePath, $writeBaselinePath);
-        return $this->fromJson($stdout);
+        $backend = 'scalpel-cli';
+        $canUseServer = !$applyFix
+            && ($configPath === null || $configPath === '')
+            && ($baselinePath === null || $baselinePath === '')
+            && ($writeBaselinePath === null || $writeBaselinePath === '');
+
+        $stdout = null;
+        if ($canUseServer) {
+            $stdout = $this->tryServerRequest($targetPath, 'json');
+            if ($stdout !== null) {
+                $backend = 'scalpel serve';
+            }
+        }
+
+        if ($stdout === null) {
+            $stdout = $this->runCliRaw($targetPath, 'json', $configPath, $baselinePath, $writeBaselinePath, $useCache, $applyFix);
+        }
+
+        return $this->fromJson($stdout, $backend);
     }
 
-    public function fromJson(string $json): AnalysisReport
+    public function tryServerRequest(string $targetPath, string $format = 'json', ?string $serverUrl = null): ?string
+    {
+        $rawBase = $serverUrl ?? getenv('SCALPEL_SERVER_URL');
+        $base = is_string($rawBase) && trim($rawBase) !== ''
+            ? rtrim(trim($rawBase), '/')
+            : 'http://127.0.0.1:' . $this->defaults->defaultPort;
+
+        if (!str_starts_with($base, 'http://') && !str_starts_with($base, 'https://')) {
+            return null;
+        }
+        if (!function_exists('curl_init')) {
+            return null;
+        }
+
+        $endpoint = $format === 'sarif' ? '/api/sarif' : '/api/report';
+        $url = $base . $endpoint . '?target=' . rawurlencode($targetPath);
+        $ch = curl_init($url);
+        if ($ch === false) {
+            return null;
+        }
+
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_CONNECTTIMEOUT_MS => 150,
+            CURLOPT_TIMEOUT_MS => 2500,
+        ]);
+        $body = curl_exec($ch);
+        $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+
+        if (!is_string($body) || $code !== 200 || trim($body) === '') {
+            return null;
+        }
+        return $body;
+    }
+
+    public function fromJson(string $json, string $backend = 'scalpel-cli'): AnalysisReport
     {
         /** @var array<string, mixed> $raw */
         $raw = json_decode($json, true, 512, JSON_THROW_ON_ERROR);
 
         return new AnalysisReport(
             tool: self::strVal($raw, 'tool', 'scalpel'),
-            version: self::strVal($raw, 'version', '0.1.0'),
+            version: self::strVal($raw, 'version', '0.2.0'),
             target: self::strVal($raw, 'target', '.'),
-            summary: $this->parseSummary(self::arrVal($raw, 'summary')),
+            summary: $this->parseSummary(self::arrVal($raw, 'summary'), $backend),
             files: array_values(array_map($this->parseFileStat(...), self::arrVal($raw, 'files'))),
             edges: array_values(array_map($this->parseEdge(...), self::arrVal($raw, 'edges'))),
             findings: array_values(array_map($this->parseFinding(...), self::arrVal($raw, 'findings'))),
@@ -114,8 +161,59 @@ final class ReportService
         return array_slice($filtered, 0, $limit);
     }
 
-    public function renderHtml(AnalysisReport $report, ReportFilter $filter, string $targetDisplay): string
+    /**
+     * @param list<EdgeView> $edges
+     */
+    public function renderDependencySvg(array $edges): string
     {
+        if ($edges === []) {
+            return '<div class="empty">No cross-namespace edges to graph.</div>';
+        }
+
+        $nodes = $this->collectUniqueNamespaces($edges);
+        $count = count($nodes);
+        $w = 640;
+        $h = 240;
+        $cx = $w / 2.0;
+        $cy = $h / 2.0;
+        $rx = 215.0;
+        $ry = 82.0;
+
+        $positions = [];
+        foreach ($nodes as $idx => $ns) {
+            $angle = (2.0 * M_PI * $idx / max(1, $count)) - (M_PI / 2.0);
+            $positions[$ns] = [$cx + ($rx * cos($angle)), $cy + ($ry * sin($angle))];
+        }
+
+        $linesSvg = $this->renderSvgEdges($edges, $positions);
+        $nodesSvg = $this->renderSvgNodes($nodes, $positions);
+
+        return <<<SVG
+        <svg viewBox="0 0 {$w} {$h}" width="100%" height="240" class="dep-svg">
+          <defs>
+            <marker id="arrow-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80"/>
+            </marker>
+            <marker id="arrow-bad" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#f87171"/>
+            </marker>
+          </defs>
+          {$linesSvg}
+          {$nodesSvg}
+        </svg>
+        SVG;
+    }
+
+    /**
+     * @param list<HistorySnapshot> $snapshots
+     */
+    public function renderHtml(
+        AnalysisReport $report,
+        ReportFilter $filter,
+        string $targetDisplay,
+        array $snapshots = [],
+        ?HistoryStore $historyStore = null,
+    ): string {
         $findings = $this->filterAndSort($report, $filter);
         $summary = $report->summary;
         $score = $summary->healthScore;
@@ -124,8 +222,7 @@ final class ReportService
             $score >= 60 => '#eab308',
             default => '#ef4444',
         };
-        $circumference = 251.2;
-        $dashOffset = $circumference * (1.0 - ($score / 100.0));
+        $dashOffset = 251.2 * (1.0 - ($score / 100.0));
         $sevHtml = $this->renderOptions(
             ['' => 'All severities', 'error' => 'Errors', 'warning' => 'Warnings', 'info' => 'Info'],
             $filter->severity?->value ?? '',
@@ -147,7 +244,11 @@ final class ReportService
 
         $rowsHtml = $this->renderFindingRows($findings);
         $edgesHtml = $this->renderEdgeRows($report->edges);
+        $depSvgHtml = $this->renderDependencySvg($report->edges);
         $filesHtml = $this->renderFileRows($report->files);
+        $trendHtml = $historyStore !== null
+            ? $historyStore->renderSparklineSvg($snapshots)
+            : '<div class="sub">History tracking disabled.</div>';
 
         $durationMs = $summary->durationMillis();
         $strictPct = $summary->filesAnalyzed > 0
@@ -157,6 +258,7 @@ final class ReportService
         $shownCount = count($findings);
         $targetEsc = self::esc($targetDisplay);
         $queryEsc = self::esc($filter->query);
+        $backendEsc = self::esc($summary->backend);
         $encodedTarget = urlencode($targetDisplay);
 
         return <<<HTML
@@ -185,6 +287,7 @@ final class ReportService
             .btn-link { color: var(--text); text-decoration: none; border: 1px solid var(--border); background: var(--panel); padding: 6px 10px; border-radius: 6px; font-size: 0.84rem; }
             .btn-link:hover { border-color: var(--accent); color: var(--accent); }
             .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 16px; margin-bottom: 24px; }
+            .two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 16px; margin-bottom: 24px; }
             .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
             .card h2 { margin: 0 0 8px 0; font-size: 0.85rem; text-transform: uppercase; color: var(--muted); letter-spacing: 0.05em; }
             .metric { font-size: 1.8rem; font-weight: 700; }
@@ -212,6 +315,7 @@ final class ReportService
             .hint { color: var(--muted); font-size: 0.82rem; margin-top: 4px; }
             .msg { font-weight: 600; }
             .empty { text-align: center; color: var(--muted); padding: 24px; }
+            .dep-svg, .trend-svg { background: #090d14; border: 1px solid var(--border); border-radius: 8px; }
             section { margin-bottom: 24px; }
           </style>
         </head>
@@ -223,7 +327,8 @@ final class ReportService
                 <div class="sub">Scala 3 PHP 8.6 Static Analyzer &amp; Architectural Linter • Target: <span class="mono">{$targetEsc}</span></div>
               </div>
               <div class="actions">
-                <span class="sub">{$summary->filesAnalyzed} file(s) in {$durationMs} ms</span>
+                <span class="badge badge-info">{$backendEsc}</span>
+                <span class="sub">{$summary->filesAnalyzed} file(s) in {$durationMs} ms (cache hits: {$summary->cacheHits}, suppressed: {$summary->suppressedCount})</span>
                 <a class="btn-link" href="?target={$encodedTarget}&amp;download=json">Export JSON</a>
                 <a class="btn-link" href="?target={$encodedTarget}&amp;download=sarif">Export SARIF</a>
               </div>
@@ -234,7 +339,7 @@ final class ReportService
                 <svg width="92" height="92" viewBox="0 0 100 100">
                   <circle cx="50" cy="50" r="40" fill="none" stroke="#1e293b" stroke-width="10"/>
                   <circle cx="50" cy="50" r="40" fill="none" stroke="{$scoreColor}" stroke-width="10"
-                          stroke-dasharray="{$circumference}" stroke-dashoffset="{$dashOffset}"
+                          stroke-dasharray="251.2" stroke-dashoffset="{$dashOffset}"
                           stroke-linecap="round" transform="rotate(-90 50 50)"/>
                   <text x="50" y="55" text-anchor="middle" fill="#f8fafc" font-size="22" font-weight="700">{$score}</text>
                 </svg>
@@ -258,6 +363,17 @@ final class ReportService
                 <div class="metric">{$summary->maxComplexity}</div>
                 <div class="sub">{$archCount} architecture finding(s)</div>
               </div>
+            </div>
+
+            <div class="two-col">
+              <section class="card">
+                <h2>Namespace Dependency Diagram</h2>
+                {$depSvgHtml}
+              </section>
+              <section class="card">
+                <h2>Health Score Trend (SQLite)</h2>
+                {$trendHtml}
+              </section>
             </div>
 
             <section class="card">
@@ -300,7 +416,7 @@ final class ReportService
             </section>
 
             <section class="card">
-              <h2>Namespace Dependency Graph</h2>
+              <h2>Namespace Dependency Table</h2>
               <table>
                 <thead>
                   <tr><th>From Namespace</th><th>To Namespace</th><th>Reference At</th><th>Status</th></tr>
@@ -324,6 +440,39 @@ final class ReportService
         HTML;
     }
 
+    private function runCliRaw(
+        string $targetPath,
+        string $format,
+        ?string $configPath,
+        ?string $baselinePath,
+        ?string $writeBaselinePath,
+        bool $useCache,
+        bool $applyFix,
+    ): string {
+        $root = dirname(__DIR__, 2);
+        $cmd = $this->buildCommand($root, $targetPath, $format, $configPath, $baselinePath, $writeBaselinePath, $useCache, $applyFix);
+        $descriptors = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
+
+        $proc = proc_open($cmd, $descriptors, $pipes, $root);
+        if (!is_resource($proc)) {
+            throw new RuntimeException('Failed to start Scala analyzer process.');
+        }
+
+        fclose($pipes[0]);
+        $stdout = stream_get_contents($pipes[1]);
+        $stderr = stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        $exitCode = proc_close($proc);
+
+        if ($exitCode !== 0 || !is_string($stdout) || trim($stdout) === '') {
+            $errText = is_string($stderr) ? trim($stderr) : 'unknown error';
+            throw new RuntimeException("Analyzer exited with code {$exitCode}: {$errText}");
+        }
+
+        return $stdout;
+    }
+
     /**
      * @return list<string>
      */
@@ -334,11 +483,20 @@ final class ReportService
         ?string $configPath,
         ?string $baselinePath,
         ?string $writeBaselinePath,
+        bool $useCache,
+        bool $applyFix,
     ): array {
         $binPath = $root . '/bin/scalpel-cli';
         $cmd = (is_file($binPath) && is_executable($binPath))
             ? [$binPath, 'analyze', $targetPath, '--format', $format, '--fail-on', 'none']
             : ['scala-cli', 'run', '--server=false', $root . '/analyzer', '--', 'analyze', $targetPath, '--format', $format, '--fail-on', 'none'];
+
+        if (!$useCache) {
+            $cmd[] = '--no-cache';
+        }
+        if ($applyFix) {
+            $cmd[] = '--fix';
+        }
 
         $optional = [
             '--config' => $configPath,
@@ -355,9 +513,82 @@ final class ReportService
     }
 
     /**
+     * @param list<EdgeView> $edges
+     * @return list<string>
+     */
+    private function collectUniqueNamespaces(array $edges): array
+    {
+        $set = [];
+        foreach ($edges as $e) {
+            $set[$e->fromNamespace] = true;
+            $set[$e->toNamespace] = true;
+        }
+        return array_keys($set);
+    }
+
+    /**
+     * @param list<EdgeView> $edges
+     * @param array<string, array{0: float, 1: float}> $positions
+     */
+    private function renderSvgEdges(array $edges, array $positions): string
+    {
+        $svg = '';
+        foreach ($edges as $e) {
+            [$x1, $y1] = $positions[$e->fromNamespace];
+            [$x2, $y2] = $positions[$e->toNamespace];
+            $dx = $x2 - $x1;
+            $dy = $y2 - $y1;
+            $len = max(1.0, hypot($dx, $dy));
+            $sx = $x1 + ($dx / $len) * 28.0;
+            $sy = $y1 + ($dy / $len) * 14.0;
+            $ex = $x2 - ($dx / $len) * 32.0;
+            $ey = $y2 - ($dy / $len) * 16.0;
+            $stroke = $e->violation ? '#f87171' : '#4ade80';
+            $marker = $e->violation ? 'url(#arrow-bad)' : 'url(#arrow-ok)';
+            $dash = $e->violation ? ' stroke-dasharray="5 3"' : '';
+            $svg .= sprintf(
+                '<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" stroke="%s" stroke-width="2" marker-end="%s"%s/>',
+                $sx,
+                $sy,
+                $ex,
+                $ey,
+                $stroke,
+                $marker,
+                $dash,
+            );
+        }
+        return $svg;
+    }
+
+    /**
+     * @param list<string> $nodes
+     * @param array<string, array{0: float, 1: float}> $positions
+     */
+    private function renderSvgNodes(array $nodes, array $positions): string
+    {
+        $svg = '';
+        foreach ($nodes as $ns) {
+            [$x, $y] = $positions[$ns];
+            $parts = explode('\\', $ns);
+            $short = count($parts) >= 2 ? $parts[count($parts) - 2] . '\\' . $parts[count($parts) - 1] : $ns;
+            $label = self::esc($short);
+            $svg .= sprintf(
+                '<rect x="%.1f" y="%.1f" width="132" height="28" rx="6" fill="#1e293b" stroke="#38bdf8" stroke-width="1.2"/>'
+                . '<text x="%.1f" y="%.1f" text-anchor="middle" fill="#f8fafc" font-size="11" font-family="ui-monospace, monospace">%s</text>',
+                $x - 66.0,
+                $y - 14.0,
+                $x,
+                $y + 4.0,
+                $label,
+            );
+        }
+        return $svg;
+    }
+
+    /**
      * @param array<string, mixed> $s
      */
-    private function parseSummary(array $s): ReportSummary
+    private function parseSummary(array $s, string $backend): ReportSummary
     {
         $durationMs = max(0, self::intVal($s, 'durationMs'));
         $score = clamp(self::intVal($s, 'healthScore'), 0, 100);
@@ -376,6 +607,9 @@ final class ReportService
             totalFindings: self::intVal($s, 'totalFindings'),
             byCategory: self::arrVal($s, 'byCategory'),
             byRule: self::arrVal($s, 'byRule'),
+            suppressedCount: self::intVal($s, 'suppressedCount'),
+            cacheHits: self::intVal($s, 'cacheHits'),
+            backend: $backend,
         );
     }
 
