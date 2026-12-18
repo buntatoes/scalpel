@@ -1,5 +1,7 @@
 # scalpel
 
+[![License: MIT-CMU](https://img.shields.io/badge/License-MIT--CMU-yellow.svg)](LICENSE)
+
 PHP 8.6 static analyzer and architectural linter written in Scala 3, paired with a PHP 8.6 CLI and web report dashboard.
 
 ## Layout
@@ -9,6 +11,15 @@ PHP 8.6 static analyzer and architectural linter written in Scala 3, paired with
 - `web/` — PHP 8.6 report models, SQLite history store (`pdo_sqlite`), `scalpel serve` HTTP bridge, CLI (`web/bin/scalpel-report.php`), web dashboard (`web/public/index.php`), and tests (`web/tests/run_tests.php`).
 - `examples/sample-app/` — Multi-layer PHP 8.6 sample codebase with `composer.json` PSR-4 mapping.
 - `tests/scala/AnalyzerTests.scala` — Scala 3 unit and integration test suite.
+
+## Building
+
+Build the packaged `bin/scalpel-cli` launcher with `scala-cli`:
+
+```bash
+mkdir -p bin
+scala-cli --power package analyzer -o bin/scalpel-cli --force
+```
 
 ## Usage
 
@@ -50,3 +61,7 @@ Suppress a specific line with `// @scalpel-ignore RULE_ID` (inline or on the pre
 - `TYPE001`–`TYPE004` — Missing `declare(strict_types=1);`, missing parameter/return type hints, nullable dereferences without `?->`/guards, and PHPDoc `@param`/`@return` parity.
 - `DEAD001`–`DEAD004` — Unreachable statements, unused `use` imports or `private` methods, unread local variables, and cross-file unreferenced declarations.
 - `MOD001` / `MOD002` — PHP 8.6 deprecated identifiers (`let`/`is`/`_`) and nested calls convertible to `|>` pipe chains.
+
+## License
+
+MIT-CMU (CMU License) — see [LICENSE](LICENSE).
