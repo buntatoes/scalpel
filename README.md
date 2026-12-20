@@ -32,6 +32,9 @@ Run the Scala analyzer directly:
 ./bin/scalpel-cli analyze examples/sample-app --baseline scalpel-baseline.json
 ./bin/scalpel-cli analyze path/to/src --fix
 ./bin/scalpel-cli analyze . --git-diff main
+./bin/scalpel-cli analyze examples/sample-app --config scalpel.json --fail-on error --no-cache
+./bin/scalpel-cli analyze examples/sample-app --cache-file .scalpel-cache.json
+./bin/scalpel-cli --version   # or --help
 ```
 
 Run the persistent analyzer daemon and PHP 8.6 web dashboard:
