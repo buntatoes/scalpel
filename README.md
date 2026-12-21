@@ -1,6 +1,6 @@
 # scalpel
 
-[![License: MIT-CMU](https://img.shields.io/badge/License-MIT--CMU-yellow.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 PHP 8.6 static analyzer and architectural linter written in Scala 3, paired with a PHP 8.6 CLI and web report dashboard.
 
@@ -67,4 +67,4 @@ Suppress a specific line with `// @scalpel-ignore RULE_ID` (inline or on the pre
 
 ## License
 
-MIT-CMU (CMU License) — see [LICENSE](LICENSE).
+MIT License — see [LICENSE](LICENSE).
