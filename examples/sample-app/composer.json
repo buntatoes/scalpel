@@ -1,0 +1,8 @@
+{
+  "name": "scalpel/sample-app",
+  "autoload": {
+    "psr-4": {
+      "SampleApp\\": "."
+    }
+  }
+}

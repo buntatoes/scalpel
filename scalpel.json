@@ -1,0 +1,22 @@
+{
+  "excludeDirs": ["vendor", ".git", "node_modules", "cache", "storage"],
+  "disabledRules": [],
+  "maxComplexity": 12,
+  "layers": [
+    {
+      "source": "Domain",
+      "forbid": ["Infrastructure", "Http", "Controller"],
+      "allowSuperglobals": false
+    },
+    {
+      "source": "Application",
+      "forbid": ["Http", "Controller"],
+      "allowSuperglobals": false
+    },
+    {
+      "source": "Infrastructure",
+      "forbid": ["Http", "Controller"],
+      "allowSuperglobals": false
+    }
+  ]
+}
